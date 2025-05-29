@@ -56,3 +56,6 @@ docs/demo.gif
 meeting_minutes.db
 
 
+.cursor
+
+pids

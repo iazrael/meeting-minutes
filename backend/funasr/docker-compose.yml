@@ -1,0 +1,22 @@
+version: '3.8'
+
+services:
+  funasr:
+    build: .
+    ports:
+      - "8178:8178"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8178
+      # 如果有GPU，取消注释下面的行
+      # - CUDA_VISIBLE_DEVICES=0
+    volumes:
+      # 缓存模型文件，避免重复下载
+      - ~/.cache/modelscope:/root/.cache/modelscope
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8178/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s 

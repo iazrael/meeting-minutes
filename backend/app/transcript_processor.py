@@ -8,7 +8,7 @@ from pydantic_ai.models.openai import OpenAIModel
 import logging
 import os
 from dotenv import load_dotenv
-from db import DatabaseManager
+from app.db import DatabaseManager
 
 
 
@@ -131,7 +131,51 @@ class TranscriptProcessor:
                 try:
                     # Run the agent to get the structured summary for the chunk
                     summary_result = await agent.run(
-                        f"""Given the following meeting transcript chunk, extract the relevant information according to the required JSON structure. If a specific section (like Critical Deadlines) has no relevant information in this chunk, return an empty list for its 'blocks'. Ensure the output is only the JSON data.
+                        f"""Given the following meeting transcript chunk, extract the relevant information according to the required JSON structure. 
+
+IMPORTANT STRUCTURE REQUIREMENTS:
+- ALL sections (SectionSummary, CriticalDeadlines, KeyItemsDecisions, ImmediateActionItems, NextSteps, OtherImportantPoints, ClosingRemarks) must be objects with "title" and "blocks" fields
+- If a section has no relevant content, use an empty blocks array: {{"title": "Section Name", "blocks": []}}
+- Each block in the blocks array must have: id, type, content, and color fields
+- The color field can be an empty string if not specified
+- MeetingName should be a string (can be empty if not determinable from this chunk)
+
+EXAMPLE STRUCTURE:
+{{
+    "MeetingName": "Meeting Title or Empty String",
+    "SectionSummary": {{
+        "title": "Section Summary", 
+        "blocks": [
+            {{"id": "1", "type": "summary", "content": "Summary text here", "color": ""}}
+        ]
+    }},
+    "CriticalDeadlines": {{
+        "title": "Critical Deadlines",
+        "blocks": []
+    }},
+    "KeyItemsDecisions": {{
+        "title": "Key Items & Decisions",
+        "blocks": [
+            {{"id": "2", "type": "decision", "content": "Decision text here", "color": ""}}
+        ]
+    }},
+    "ImmediateActionItems": {{
+        "title": "Immediate Action Items",
+        "blocks": []
+    }},
+    "NextSteps": {{
+        "title": "Next Steps", 
+        "blocks": []
+    }},
+    "OtherImportantPoints": {{
+        "title": "Other Important Points",
+        "blocks": []
+    }},
+    "ClosingRemarks": {{
+        "title": "Closing Remarks",
+        "blocks": []
+    }}
+}}
 
                         Transcript Chunk:
                         ---

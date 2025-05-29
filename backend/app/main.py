@@ -6,10 +6,10 @@ import uvicorn
 from typing import Optional, List
 import logging
 from dotenv import load_dotenv
-from db import DatabaseManager
+from app.db import DatabaseManager
 import json
 from threading import Lock
-from transcript_processor import TranscriptProcessor
+from app.transcript_processor import TranscriptProcessor
 import time
 
 # Load environment variables
@@ -84,7 +84,7 @@ class SaveTranscriptRequest(BaseModel):
 class SaveModelConfigRequest(BaseModel):
     provider: str
     model: str
-    whisperModel: str
+    asrModel: str
     apiKey: Optional[str] = None
 
 class TranscriptRequest(BaseModel):
@@ -428,15 +428,30 @@ async def save_transcript(request: SaveTranscriptRequest):
 async def get_model_config():
     """Get the current model configuration"""
     model_config = await db.get_model_config()
-    api_key = await db.get_api_key(model_config["provider"])
-    if api_key != None:
-        model_config["apiKey"] = api_key
+    
+    # If no configuration exists, return default values
+    if model_config is None:
+        model_config = {
+            "provider": "ollama",
+            "model": "qwen3:8b",
+            "asrModel": "sensevoice-small"
+        }
+    
+    # Try to get API key if provider is specified
+    if "provider" in model_config and model_config["provider"]:
+        try:
+            api_key = await db.get_api_key(model_config["provider"])
+            if api_key is not None:
+                model_config["apiKey"] = api_key
+        except Exception as e:
+            logger.warning(f"Failed to get API key for provider {model_config['provider']}: {str(e)}")
+    
     return model_config
 
 @app.post("/save-model-config")
 async def save_model_config(request: SaveModelConfigRequest):
     """Save the model configuration"""
-    await db.save_model_config(request.provider, request.model, request.whisperModel)
+    await db.save_model_config(request.provider, request.model, request.asrModel)
     if request.apiKey != None:
         await db.save_api_key(request.apiKey, request.provider)
     return {"status": "success", "message": "Model configuration saved successfully"}  
@@ -449,18 +464,16 @@ async def get_api_key(request: GetApiKeyRequest):
     """Get the API key for a given provider"""
     return await db.get_api_key(request.provider)
 
-
-
-
 @app.on_event("shutdown")
 async def shutdown_event():
-    """Cleanup on API shutdown"""
-    logger.info("API shutting down, cleaning up resources")
+    """Cleanup resources on shutdown"""
     try:
+        logger.info("Shutting down application...")
         processor.cleanup()
-        logger.info("Successfully cleaned up resources")
+        await db.close()
+        logger.info("Application shutdown completed")
     except Exception as e:
-        logger.error(f"Error during cleanup: {str(e)}", exc_info=True)
+        logger.error(f"Error during shutdown: {str(e)}", exc_info=True)
 
 if __name__ == "__main__":
     import multiprocessing

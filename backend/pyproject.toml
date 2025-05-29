@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "backend"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "aiosqlite==0.21.0",
+    "devtools==0.12.2",
+    "fastapi>=0.104.1",
+    "funasr>=1.1.4",
+    "modelscope>=1.16.1",
+    "numpy>=1.24.3",
+    "pandas==2.2.3",
+    "pydantic==2.11.3",
+    "pydantic-ai==0.0.19",
+    "python-dotenv==1.1.0",
+    "python-multipart>=0.0.6",
+    "soundfile>=0.12.1",
+    "torch>=2.0.1",
+    "torchaudio>=2.0.1",
+    "uvicorn>=0.24.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*", "funasr*", "scripts*"]
+
+[tool.uv]
+package = true
+dev-dependencies = [
+    "pytest>=7.0.0",
+    "black>=23.0.0",
+    "flake8>=6.0.0",
+]
