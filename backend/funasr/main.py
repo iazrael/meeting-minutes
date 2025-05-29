@@ -3,22 +3,35 @@
 
 import os
 import io
+import re
 import logging
 import tempfile
 import numpy as np
 import soundfile as sf
+import sys
 from typing import List, Dict, Any
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from funasr import AutoModel
 from funasr.utils.postprocess_utils import rich_transcription_postprocess
+import torch  # 导入PyTorch
 
 # 配置日志
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    stream=sys.stdout,
+    force=True  # 强制重新配置日志，覆盖之前的配置
 )
 logger = logging.getLogger(__name__)
+
+# 设置根日志器的级别
+logging.getLogger().setLevel(logging.INFO)
+
+# 强制刷新日志
+import sys
+sys.stdout.flush()
+sys.stderr.flush()
 
 # 创建FastAPI应用
 app = FastAPI(
@@ -48,11 +61,22 @@ def init_model():
         # 使用SenseVoiceSmall模型
         model_dir = "iic/SenseVoiceSmall"
         
+        # 使用PyTorch检测CUDA是否可用
+        if torch.cuda.is_available():
+            device = "cuda:0"
+            logger.info(f"检测到CUDA可用: {torch.cuda.get_device_name(0)}")
+        else:
+            device = "cpu"
+            logger.info("未检测到CUDA，使用CPU")
+
+        logger.info(f"使用设备: {device}")
+
         model = AutoModel(
             model=model_dir,
             vad_model="fsmn-vad",
             vad_kwargs={"max_single_segment_time": 30000},
-            device="cuda:0" if os.environ.get("CUDA_VISIBLE_DEVICES") else "cpu",
+            device=device,
+            disable_update=True
         )
         
         logger.info("FunASR模型初始化成功")
@@ -152,55 +176,175 @@ def transcribe_audio(audio_array: np.ndarray) -> Dict[str, Any]:
                 merge_length_s=15,
             )
             
+            # 输出完整的响应结构，帮助调试
+            logger.info(f"FunASR返回的原始结果：{res}")
+            if res and len(res) > 0:
+                logger.info(f"第一个结果的字段：{list(res[0].keys())}")
+                for key, value in res[0].items():
+                    logger.info(f"字段 {key}: {type(value)} - {value}")
+            
             # 处理识别结果
             if res and len(res) > 0:
                 # 获取识别文本
                 text = rich_transcription_postprocess(res[0]["text"])
                 
+                # 计算音频总时长（秒）
+                audio_samples = len(audio_array)
+                sample_rate = 16000  # 采样率
+                total_duration = audio_samples / sample_rate
+                
+                logger.info(f"音频总样本数: {audio_samples}, 采样率: {sample_rate}Hz, 计算得到的总时长: {total_duration:.3f}秒")
+                
                 # 构造兼容asr格式的响应
                 segments = []
                 
-                # 如果有时间戳信息，使用它；否则创建默认时间戳
-                if "timestamp" in res[0] and res[0]["timestamp"]:
-                    timestamps = res[0]["timestamp"]
-                    words = text.split()
-                    
-                    # 为每个词分配时间戳
-                    if len(timestamps) >= 2:
-                        duration = timestamps[-1] - timestamps[0]
-                        word_duration = duration / len(words) if words else 0
+                if text.strip():  # 如果有识别结果
+                    # 检查是否有VAD分段信息
+                    if "vad_time" in res[0] and res[0]["vad_time"]:
+                        # 使用VAD分段时间信息
+                        vad_segments = res[0]["vad_time"]
+                        logger.info(f"使用VAD分段时间信息: {vad_segments}")
                         
-                        for i, word in enumerate(words):
-                            start_time = timestamps[0] + i * word_duration
-                            end_time = start_time + word_duration
-                            segments.append({
-                                "text": word,
-                                "t0": start_time / 1000.0,  # 转换为秒
-                                "t1": end_time / 1000.0
-                            })
+                        # 将文本按标点符号分割成句子
+                        sentences = re.split(r'[。！？.!?，,]', text)
+                        sentences = [s.strip() for s in sentences if s.strip()]
+                        
+                        if not sentences:  # 如果没有标点符号，就把整个文本作为一个句子
+                            sentences = [text.strip()]
+                        
+                        # 尝试将句子匹配到VAD分段
+                        if len(sentences) <= len(vad_segments):
+                            # 有足够的VAD分段，一一对应
+                            for i, sentence in enumerate(sentences):
+                                start_time = float(vad_segments[i][0])
+                                end_time = float(vad_segments[i][1])
+                                # 原来的值是秒，转换为毫秒单位
+                                start_time_ms = start_time * 1000.0
+                                end_time_ms = end_time * 1000.0
+                                logger.info(f'句子: "{sentence}", start_time:{start_time:.2f}秒, end_time:{end_time:.2f}秒')
+                                logger.info(f'转换为毫秒: start_time:{start_time_ms:.1f}ms, end_time:{end_time_ms:.1f}ms')
+                                segments.append({
+                                    "text": sentence,
+                                    "t0": round(start_time_ms, 1),
+                                    "t1": round(end_time_ms, 1)
+                                })
+                        else:
+                            # VAD分段数量少于句子数量，需要分配
+                            vad_total_duration = sum(float(seg[1]) - float(seg[0]) for seg in vad_segments)
+                            sentence_count = len(sentences)
+                            
+                            # 计算每个句子平均时长
+                            avg_sentence_duration = vad_total_duration / sentence_count
+                            current_vad_index = 0
+                            vad_position = 0.0  # 当前VAD段内的位置
+                            
+                            for i, sentence in enumerate(sentences):
+                                current_vad = vad_segments[current_vad_index]
+                                vad_start = float(current_vad[0])
+                                vad_end = float(current_vad[1])
+                                vad_duration = vad_end - vad_start
+                                
+                                # 计算这个句子在VAD段中的开始和结束位置
+                                start_time = vad_start + vad_position
+                                end_position = vad_position + avg_sentence_duration
+                                
+                                # 如果超出当前VAD段，需要跨段
+                                while end_position > vad_duration and current_vad_index < len(vad_segments) - 1:
+                                    # 剩余时长
+                                    remaining = vad_duration - vad_position
+                                    end_position -= remaining
+                                    
+                                    # 移动到下一个VAD段
+                                    current_vad_index += 1
+                                    current_vad = vad_segments[current_vad_index]
+                                    vad_start = float(current_vad[0])
+                                    vad_end = float(current_vad[1])
+                                    vad_duration = vad_end - vad_start
+                                    vad_position = 0
+                                
+                                # 确保不超出当前VAD段的结束时间
+                                end_time = min(vad_start + end_position, vad_end)
+                                
+                                # 更新VAD段内的位置
+                                vad_position = end_position if end_position < vad_duration else 0
+                                
+                                # 原来的值是秒，转换为毫秒单位
+                                start_time_ms = start_time * 1000.0
+                                end_time_ms = end_time * 1000.0
+                                logger.info(f'句子: "{sentence}", start_time:{start_time:.2f}秒, end_time:{end_time:.2f}秒')
+                                logger.info(f'转换为毫秒: start_time:{start_time_ms:.1f}ms, end_time:{end_time_ms:.1f}ms')
+                                segments.append({
+                                    "text": sentence,
+                                    "t0": round(start_time_ms, 1),
+                                    "t1": round(end_time_ms, 1)
+                                })
                     else:
-                        # 如果时间戳信息不完整，创建默认分段
-                        segments.append({
-                            "text": text,
-                            "t0": 0.0,
-                            "t1": len(audio_array) / 16000.0
-                        })
+                        # 没有VAD分段信息，继续使用原来的均分方法
+                        logger.info("没有VAD分段信息，使用均分方法分配时间戳")
+                        
+                        # 将文本按标点符号分割成句子
+                        sentences = re.split(r'[。！？.!?，,]', text)
+                        sentences = [s.strip() for s in sentences if s.strip()]
+                        
+                        if not sentences:  # 如果没有标点符号，就把整个文本作为一个句子
+                            sentences = [text.strip()]
+                        
+                        # 为每个句子分配时间戳
+                        sentence_count = len(sentences)
+                        
+                        # 根据句子数量和总时长分配时间，确保时间戳不超过实际音频时长
+                        if sentence_count > 0:
+                            sentence_duration = total_duration / sentence_count
+                            
+                            # 创建分段
+                            for i, sentence in enumerate(sentences):
+                                start_time = i * sentence_duration
+                                end_time = (i + 1) * sentence_duration
+                                
+                                # 确保最后一个句子的结束时间不超过总时长
+                                if i == sentence_count - 1:
+                                    end_time = min(end_time, total_duration)
+                                # 转换为毫秒，和前端保持一致
+                                start_time_ms = start_time * 1000.0
+                                end_time_ms = end_time * 1000.0
+                                logger.info(f'句子: "{sentence}", start_time:{start_time:.2f}秒, end_time:{end_time:.2f}秒')
+                                logger.info(f'转换为毫秒: start_time:{start_time_ms:.1f}ms, end_time:{end_time_ms:.1f}ms')
+                                segments.append({
+                                    "text": sentence,
+                                    "t0": round(start_time_ms, 1),
+                                    "t1": round(end_time_ms, 1)
+                                })
+                        else:
+                            # 如果分割后没有有效句子，将整个文本作为一个句子
+                            logger.info(f'完整文本: "{text.strip()}", start_time:0.00秒, end_time:{total_duration:.2f}秒')
+                            segments.append({
+                                "text": text.strip(),
+                                "t0": 0.0,
+                                "t1": round(total_duration * 1000.0, 1)  # 转换为毫秒
+                            })
                 else:
-                    # 没有时间戳信息，创建单个分段
+                    # 没有识别结果，返回空分段
                     segments.append({
-                        "text": text,
+                        "text": "",
                         "t0": 0.0,
-                        "t1": len(audio_array) / 16000.0
+                        "t1": round(total_duration * 1000.0, 1)  # 转换为毫秒
                     })
                 
+                logger.info(f"返回总时长(秒): {total_duration:.2f}")
                 return {
                     "segments": segments,
-                    "buffer_size_ms": int(len(audio_array) / 16000.0 * 1000)
+                    "buffer_size_ms": int(total_duration * 1000)
                 }
             else:
+                # 没有识别结果
+                total_duration = len(audio_array) / 16000.0
                 return {
-                    "segments": [],
-                    "buffer_size_ms": int(len(audio_array) / 16000.0 * 1000)
+                    "segments": [{
+                        "text": "",
+                        "t0": 0.0,
+                        "t1": round(total_duration * 1000.0, 1)  # 转换为毫秒
+                    }],
+                    "buffer_size_ms": int(total_duration * 1000)
                 }
                 
         finally:
@@ -266,10 +410,22 @@ async def health_check():
 @app.on_event("startup")
 async def startup_event():
     """应用启动时初始化模型"""
+    logger.info("=" * 50)
     logger.info("启动FunASR服务...")
+    logger.info("Python版本: %s", sys.version)
+    logger.info("工作目录: %s", os.getcwd())
+    logger.info("CUDA_VISIBLE_DEVICES: %s", os.environ.get("CUDA_VISIBLE_DEVICES", "未设置"))
+    logger.info("=" * 50)
+    
     success = init_model()
     if not success:
         logger.error("模型初始化失败，服务可能无法正常工作")
+    else:
+        logger.info("FunASR服务启动完成！")
+    
+    # 强制刷新日志
+    sys.stdout.flush()
+    sys.stderr.flush()
 
 @app.on_event("shutdown")
 async def shutdown_event():
@@ -283,11 +439,28 @@ if __name__ == "__main__":
     host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "8178"))
     
+    # 添加测试日志，确保日志配置正常工作
+    logger.info("=" * 60)
+    logger.info("开始启动FunASR服务...")
+    logger.info(f"Python版本: {sys.version}")
+    logger.info(f"工作目录: {os.getcwd()}")
     logger.info(f"启动FunASR服务，监听 {host}:{port}")
+    logger.info("=" * 60)
+    
+    # 强制刷新日志
+    sys.stdout.flush()
+    sys.stderr.flush()
+    
+    # 配置uvicorn的日志，确保不会覆盖我们的日志配置
+    log_config = uvicorn.config.LOGGING_CONFIG
+    log_config["formatters"]["default"]["fmt"] = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    log_config["formatters"]["access"]["fmt"] = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     
     uvicorn.run(
         app,
         host=host,
         port=port,
-        log_level="info"
+        log_level="info",
+        log_config=log_config,
+        access_log=True
     ) 

@@ -132,13 +132,21 @@ log_success "所有端口检查完成"
 PID_DIR="$SCRIPT_DIR/pids"
 mkdir -p "$PID_DIR"
 
+# 创建日志目录
+LOG_DIR="$SCRIPT_DIR/logs"
+mkdir -p "$LOG_DIR"
+
+# 设置Python环境变量，禁用输出缓冲
+export PYTHONUNBUFFERED=1
+
 # 启动主应用服务
 log_info "启动主应用服务 (app/main.py)..."
 cd "$SCRIPT_DIR"
-uv run uvicorn app.main:app --host $APP_HOST --port $APP_PORT --reload &
+uv run uvicorn app.main:app --host $APP_HOST --port $APP_PORT --reload --log-level info > "$LOG_DIR/app.log" 2>&1 &
 APP_PID=$!
 echo $APP_PID > "$PID_DIR/app.pid"
 log_success "主应用服务已启动，PID: $APP_PID"
+log_info "主应用日志文件: $LOG_DIR/app.log"
 
 # 等待一下确保第一个服务启动
 sleep 2
@@ -146,10 +154,11 @@ sleep 2
 # 启动FunASR服务
 log_info "启动FunASR服务 (funasr/main.py)..."
 cd "$SCRIPT_DIR"
-uv run uvicorn funasr.main:app --host $FUNASR_HOST --port $FUNASR_PORT --reload &
+uv run uvicorn funasr.main:app --host $FUNASR_HOST --port $FUNASR_PORT --reload --log-level info --access-log > "$LOG_DIR/funasr.log" 2>&1 &
 FUNASR_PID=$!
 echo $FUNASR_PID > "$PID_DIR/funasr.pid"
 log_success "FunASR服务已启动，PID: $FUNASR_PID"
+log_info "FunASR日志文件: $LOG_DIR/funasr.log"
 
 # 创建停止脚本
 cat > "$SCRIPT_DIR/stop_services.sh" << 'EOF'
@@ -221,11 +230,26 @@ log_info "服务访问地址:"
 log_info "  主应用服务: http://$APP_HOST:$APP_PORT"
 log_info "  FunASR服务: http://$FUNASR_HOST:$FUNASR_PORT"
 log_info ""
+log_info "日志文件位置:"
+log_info "  主应用日志: $LOG_DIR/app.log"
+log_info "  FunASR日志: $LOG_DIR/funasr.log"
+log_info ""
+log_info "实时查看日志命令:"
+log_info "  主应用: tail -f $LOG_DIR/app.log"
+log_info "  FunASR: tail -f $LOG_DIR/funasr.log"
+log_info "  所有日志: tail -f $LOG_DIR/*.log"
+log_info ""
 log_info "要停止所有服务，请运行: ./stop_services.sh"
 log_info "要查看服务状态，请运行: ps aux | grep uvicorn"
 
+# 直接查看所有日志
+echo ""
+log_info "开始实时查看所有服务日志 (按Ctrl+C返回)..."
+sleep 1
+tail -f "$LOG_DIR/app.log" "$LOG_DIR/funasr.log"
+
 # 等待用户中断
-log_info "或者按 Ctrl+C 停止所有服务..."
+log_info "按 Ctrl+C 停止所有服务..."
 trap 'log_info "正在停止服务..."; ./stop_services.sh; exit 0' INT
 
 # 保持脚本运行
