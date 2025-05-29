@@ -210,25 +210,66 @@ fn configure_linux_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
     // Add input devices
     for device in host.input_devices()? {
         if let Ok(name) = device.name() {
+            info!("Found Linux input device: {}", name);
             devices.push(AudioDevice::new(name, DeviceType::Input));
         }
     }
     
-    // Add PulseAudio monitor sources for system audio
-    if let Ok(pulse_host) = cpal::host_from_id(cpal::HostId::Pulse) {
-        for device in pulse_host.input_devices()? {
+    // Add output devices from default host
+    if let Ok(output_devices) = host.output_devices() {
+        for device in output_devices {
             if let Ok(name) = device.name() {
-                // Check if it's a monitor source
-                if name.contains("monitor") {
-                    devices.push(AudioDevice::new(
-                        format!("{} (System Audio)", name),
-                        DeviceType::Output
-                    ));
-                }
+                info!("Found Linux output device: {}", name);
+                devices.push(AudioDevice::new(name, DeviceType::Output));
             }
         }
     }
     
+    // Try to add PulseAudio devices (both input and output)
+    let available_hosts = cpal::available_hosts();
+    for host_id in available_hosts {
+        // Check if this is a PulseAudio-related host
+        if format!("{:?}", host_id).to_lowercase().contains("pulse") {
+            if let Ok(pulse_host) = cpal::host_from_id(host_id) {
+                // Add PulseAudio input devices (including monitor sources)
+                if let Ok(pulse_devices) = pulse_host.input_devices() {
+                    for device in pulse_devices {
+                        if let Ok(name) = device.name() {
+                            // Check if it's a monitor source for system audio capture
+                            if name.contains("monitor") {
+                                info!("Found PulseAudio monitor source: {}", name);
+                                devices.push(AudioDevice::new(
+                                    format!("{} (System Audio)", name),
+                                    DeviceType::Output
+                                ));
+                            } else {
+                                // Regular PulseAudio input device
+                                if !devices.iter().any(|d| d.name == name && d.device_type == DeviceType::Input) {
+                                    info!("Found PulseAudio input device: {}", name);
+                                    devices.push(AudioDevice::new(name, DeviceType::Input));
+                                }
+                            }
+                        }
+                    }
+                }
+                
+                // Add PulseAudio output devices
+                if let Ok(pulse_output_devices) = pulse_host.output_devices() {
+                    for device in pulse_output_devices {
+                        if let Ok(name) = device.name() {
+                            if !devices.iter().any(|d| d.name == name && d.device_type == DeviceType::Output) {
+                                info!("Found PulseAudio output device: {}", name);
+                                devices.push(AudioDevice::new(name, DeviceType::Output));
+                            }
+                        }
+                    }
+                }
+                break; // Found PulseAudio host, no need to continue
+            }
+        }
+    }
+    
+    info!("Found {} Linux audio devices total", devices.len());
     Ok(devices)
 }
 
@@ -341,10 +382,55 @@ pub fn default_output_device() -> Result<AudioDevice> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("No default output device found"))?;
-        return Ok(AudioDevice::new(device.name()?, DeviceType::Output));
+        
+        // First try to get the default output device from the default host
+        if let Some(device) = host.default_output_device() {
+            if let Ok(name) = device.name() {
+                info!("Found default output device: {}", name);
+                return Ok(AudioDevice::new(name, DeviceType::Output));
+            }
+        }
+        
+        // If default host doesn't work, try to find any available output device
+        if let Ok(output_devices) = host.output_devices() {
+            for device in output_devices {
+                if let Ok(name) = device.name() {
+                    info!("Using first available output device: {}", name);
+                    return Ok(AudioDevice::new(name, DeviceType::Output));
+                }
+            }
+        }
+        
+        // Try to use PulseAudio monitor sources as fallback for system audio capture
+        let available_hosts = cpal::available_hosts();
+        for host_id in available_hosts {
+            if format!("{:?}", host_id).to_lowercase().contains("pulse") {
+                if let Ok(pulse_host) = cpal::host_from_id(host_id) {
+                    // Try to get default output device from PulseAudio host
+                    if let Some(device) = pulse_host.default_output_device() {
+                        if let Ok(name) = device.name() {
+                            info!("Found PulseAudio default output device: {}", name);
+                            return Ok(AudioDevice::new(name, DeviceType::Output));
+                        }
+                    }
+                    
+                    // Try to find monitor sources for system audio
+                    if let Ok(pulse_devices) = pulse_host.input_devices() {
+                        for device in pulse_devices {
+                            if let Ok(name) = device.name() {
+                                if name.contains("monitor") {
+                                    info!("Using PulseAudio monitor source as output device: {}", name);
+                                    return Ok(AudioDevice::new(name, DeviceType::Output));
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        
+        Err(anyhow!("No default output device found"))
     }
 }
 
@@ -860,16 +946,60 @@ pub async fn get_device_and_config(
 
                 #[cfg(target_os = "linux")]
                 {
-                    // For Linux, we use PulseAudio monitor sources for system audio
-                    if let Ok(pulse_host) = cpal::host_from_id(cpal::HostId::Pulse) {
-                        for device in pulse_host.input_devices()? {
+                    // First try to find the device in the default host's output devices
+                    if let Ok(output_devices) = host.output_devices() {
+                        for device in output_devices {
                             if let Ok(name) = device.name() {
                                 if name == audio_device.name {
+                                    info!("Found output device in default host: {}", name);
                                     let default_config = device
-                                        .default_input_config()
-                                        .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;
+                                        .default_output_config()
+                                        .map_err(|e| anyhow!("Failed to get default output config: {}", e))?;
                                     return Ok((device, default_config));
                                 }
+                            }
+                        }
+                    }
+                    
+                    // For Linux, we use PulseAudio monitor sources for system audio
+                    // Use a more defensive approach to handle different cpal versions
+                    let available_hosts = cpal::available_hosts();
+                    for host_id in available_hosts {
+                        // Check if this is a PulseAudio-related host
+                        if format!("{:?}", host_id).to_lowercase().contains("pulse") {
+                            if let Ok(pulse_host) = cpal::host_from_id(host_id) {
+                                // Try to find in PulseAudio output devices first
+                                if let Ok(pulse_output_devices) = pulse_host.output_devices() {
+                                    for device in pulse_output_devices {
+                                        if let Ok(name) = device.name() {
+                                            if name == audio_device.name {
+                                                info!("Found output device in PulseAudio host: {}", name);
+                                                let default_config = device
+                                                    .default_output_config()
+                                                    .map_err(|e| anyhow!("Failed to get default output config: {}", e))?;
+                                                return Ok((device, default_config));
+                                            }
+                                        }
+                                    }
+                                }
+                                
+                                // Then try PulseAudio input devices (for monitor sources)
+                                if let Ok(pulse_devices) = pulse_host.input_devices() {
+                                    for device in pulse_devices {
+                                        if let Ok(name) = device.name() {
+                                            // Check for exact match or if it's a monitor source
+                                            if name == audio_device.name || 
+                                               (audio_device.name.contains("(System Audio)") && name.contains("monitor")) {
+                                                info!("Found monitor source in PulseAudio host: {}", name);
+                                                let default_config = device
+                                                    .default_input_config()
+                                                    .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;
+                                                return Ok((device, default_config));
+                                            }
+                                        }
+                                    }
+                                }
+                                break; // Found PulseAudio host, no need to continue
                             }
                         }
                     }
